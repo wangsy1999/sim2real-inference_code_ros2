@@ -25,6 +25,8 @@
 
 #include "hightorque_rl_inference/hightorque_rl_inference.h"
 #include <algorithm>
+#include <chrono>
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <cmath>
 #include <cstring>
 #include <atomic>
@@ -106,9 +108,7 @@ namespace hightorque_rl_inference
 
     HighTorqueRLInference::HighTorqueRLInference(const rclcpp::NodeOptions& options)
         : rclcpp::Node("hightorque_rl_inference_node", options),
-          quit_(false),
-          stateReceived_(false),
-          imuReceived_(false)
+          quit_(false)
     {
         RCLCPP_INFO(this->get_logger(), "=== 初始化多线程回调组 / Initializing Multi-threaded Callback Groups ===");
         
@@ -255,19 +255,27 @@ namespace hightorque_rl_inference
     {
         RCLCPP_INFO(this->get_logger(), "=== 初始化发布者和订阅者 / Initializing Publishers and Subscribers ===");
         
-        // ===== 发布者 / Publishers =====
-        std::string presetTopic = "/" + modelType_ + "_preset";
-        auto presetQos = rclcpp::QoS(10);
-        presetPub_ = this->create_publisher<std_msgs::msg::String>(presetTopic, presetQos);
+        rcl_interfaces::msg::ParameterDescriptor descriptor;
+        descriptor.read_only = true;
+        dryRun_ = this->declare_parameter<bool>("dry_run", false, descriptor);
 
-        std::string topicName = "/" + modelType_ + "_all";
-        auto cmdQos = rclcpp::QoS(1000).best_effort().durability_volatile();
-        jointCmdPub_ = this->create_publisher<sensor_msgs::msg::JointState>(topicName, cmdQos);
-        
+        // ===== 发布者 / Publishers =====
+        if (!dryRun_)
+        {
+            std::string presetTopic = "/" + modelType_ + "_preset";
+            auto presetQos = rclcpp::QoS(10);
+            presetPub_ = this->create_publisher<std_msgs::msg::String>(presetTopic, presetQos);
+
+            std::string topicName = "/" + modelType_ + "_all";
+            auto cmdQos = rclcpp::QoS(1000).best_effort().durability_volatile();
+            jointCmdPub_ = this->create_publisher<sensor_msgs::msg::JointState>(topicName, cmdQos);
+        }
+
         std::string obsTopicName = "/rl_observation";
         auto obsQos = rclcpp::QoS(100);
         obsPub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>(obsTopicName, obsQos);
         
+        targetPub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>("/rl_target_position", obsQos);
         std::string actionTopicName = "/rl_action";
         actionPub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>(actionTopicName, obsQos);
 
@@ -303,16 +311,19 @@ namespace hightorque_rl_inference
             std::bind(&HighTorqueRLInference::cmdVelCallback, this, std::placeholders::_1),
             commandSubOptions);
 
-        std::string joy_topic = "/joy";
-        this->declare_parameter<std::string>("joy_topic", joy_topic);
-        this->get_parameter("joy_topic", joy_topic);
-        joySub_ = this->create_subscription<sensor_msgs::msg::Joy>(
-            joy_topic, 10,
-            std::bind(&HighTorqueRLInference::joyCallback, this, std::placeholders::_1),
-            commandSubOptions);
+        if (!dryRun_)
+        {
+            std::string joy_topic = "/joy";
+            this->declare_parameter<std::string>("joy_topic", joy_topic);
+            this->get_parameter("joy_topic", joy_topic);
+            joySub_ = this->create_subscription<sensor_msgs::msg::Joy>(
+                joy_topic, 10,
+                std::bind(&HighTorqueRLInference::joyCallback, this, std::placeholders::_1),
+                commandSubOptions);
 
-        // ===== 服务客户端 / Service Client =====
-        rlPathClient_ = this->create_client<sim2real_msg_ros2::srv::Common>("/develop/rl_path");
+            // ===== 服务客户端 / Service Client =====
+            rlPathClient_ = this->create_client<sim2real_msg_ros2::srv::Common>("/develop/rl_path");
+        }
 
         // ===== 加载推理策略 / Load Inference Policy =====
         if (!loadPolicy())
@@ -340,8 +351,17 @@ namespace hightorque_rl_inference
             return false;
         }
         ret = rknn_query(ctx_, RKNN_QUERY_IN_OUT_NUM, &ioNum_, sizeof(ioNum_));
-        if (ret < 0)
+        rknn_tensor_attr input{}, output{};
+        if (ret < 0 || ioNum_.n_input != 1 || ioNum_.n_output != 1 ||
+            rknn_query(ctx_, RKNN_QUERY_INPUT_ATTR, &input, sizeof(input)) < 0 ||
+            rknn_query(ctx_, RKNN_QUERY_OUTPUT_ATTR, &output, sizeof(output)) < 0 ||
+            input.n_elems != static_cast<uint32_t>(obsInput_.size()) ||
+            output.n_elems != static_cast<uint32_t>(numActions_) ||
+            numSingleObs_ != 36 || numActions_ != 12)
         {
+            RCLCPP_ERROR(this->get_logger(),
+                         "模型与原控制器不匹配。Mini Pi 705 维模型请使用 mini_pi.launch.py");
+            rknn_destroy(ctx_);
             return false;
         }
 
@@ -438,6 +458,12 @@ namespace hightorque_rl_inference
         // Update observation history
         histObs_.push_back(observations_);
         histObs_.pop_front();
+    }
+
+    static int64_t steadyMillis()
+    {
+        using namespace std::chrono;
+        return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
     }
 
     /**
@@ -540,10 +566,7 @@ namespace hightorque_rl_inference
             }
         }
 
-        if (!stateReceived_.load())
-        {
-            stateReceived_.store(true);
-        }
+        if (dryRun_) lastJointMs_.store(steadyMillis());
     }
 
     void HighTorqueRLInference::motorStateCallback(const sensor_msgs::msg::JointState::SharedPtr msg)
@@ -568,11 +591,6 @@ namespace hightorque_rl_inference
                 }
             }
         }
-
-        if (!stateReceived_.load())
-        {
-            stateReceived_.store(true);
-        }
     }
 
     void HighTorqueRLInference::imuCallback(const sensor_msgs::msg::Imu::SharedPtr msg)
@@ -591,10 +609,7 @@ namespace hightorque_rl_inference
         baseAngVel_[1] = msg->angular_velocity.y;
         baseAngVel_[2] = msg->angular_velocity.z;
         
-        if (!imuReceived_.load())
-        {
-            imuReceived_.store(true);
-        }
+        if (dryRun_) lastImuMs_.store(steadyMillis());
     }
 
     void HighTorqueRLInference::cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr msg)
@@ -699,6 +714,15 @@ namespace hightorque_rl_inference
         }
 
         // ===== 1. 更新观测值 / Update Observations =====
+        // Only rbt_state supplies the joint positions used by the policy.
+        if (dryRun_)
+        {
+            const auto oldest = std::min(lastJointMs_.load(), lastImuMs_.load());
+            if (oldest < 0 || steadyMillis() - oldest >= 1000)
+            {
+                return;
+            }
+        }
         updateObservation();
         
         // 发布观测值（用于调试和可视化）
@@ -720,6 +744,16 @@ namespace hightorque_rl_inference
         
         // ===== 2. 运行推理生成动作 / Run Inference to Generate Actions =====
         updateAction();
+        const double scale = (currentState_ == RUNNING) ? actionScale_ : 0.05;
+        std_msgs::msg::Float64MultiArray target;
+        target.data.resize(numActions_);
+        for (int i = 0; i < numActions_; ++i)
+            target.data[i] = action_[i] * scale;
+        targetPub_->publish(target);
+        if (dryRun_)
+        {
+            return;
+        }
 
         // ===== 3. 发布关节指令 / Publish Joint Commands =====
         sensor_msgs::msg::JointState msg;
@@ -731,16 +765,14 @@ namespace hightorque_rl_inference
         msg.velocity.resize(22);
         msg.effort.resize(22);
 
-        // 根据当前状态调整动作缩放
-        // Adjust action scaling based on current state
-        double scale = (currentState_ == RUNNING) ? actionScale_ : 0.05;
+
         
         // 填充关节指令（前12个是控制关节，后10个为0）
         // Fill joint commands (first 12 are control joints, last 10 are zeros)
         for (int i = 0; i < 12; ++i)
         {
             msg.name[i] = "test" + std::to_string(i + 1);
-            msg.position[i] = action_[i] * scale;
+            msg.position[i] = target.data[i];
             msg.velocity[i] = 0.0;
             msg.effort[i] = 0.0;
         }
@@ -755,13 +787,13 @@ namespace hightorque_rl_inference
         jointCmdPub_->publish(msg);
     }
 
-    void HighTorqueRLInference::run()
+    bool HighTorqueRLInference::configureController()
     {
         RCLCPP_INFO(this->get_logger(), "=== 等待外部service /develop/rl_path 可用 / Waiting for service ===");
         if (!rlPathClient_->wait_for_service(std::chrono::seconds(10)))
         {
             RCLCPP_ERROR(this->get_logger(), "Service /develop/rl_path 超时未响应");
-            return;
+            return false;
         }
 
         RCLCPP_INFO(this->get_logger(), "调用 /develop/rl_path service...");
@@ -784,16 +816,30 @@ namespace hightorque_rl_inference
             else
             {
                 RCLCPP_ERROR(this->get_logger(), "Service调用失败: %s", response->error_message.c_str());
-                return;
+                return false;
             }
         }
         else
         {
             RCLCPP_ERROR(this->get_logger(), "无法调用 /develop/rl_path service");
+            return false;
+        }
+
+        return true;
+    }
+
+    void HighTorqueRLInference::run()
+    {
+        if (dryRun_)
+        {
+            RCLCPP_WARN(this->get_logger(), "DRY RUN: 空跑，无控制输出。等待 rbt_state 和 IMU");
+            currentState_ = RUNNING;
+        }
+        else if (!configureController())
+        {
             return;
         }
 
-        // ===== 创建控制循环定时器（在独立线程中运行）/ Create Control Loop Timer =====
         RCLCPP_INFO(this->get_logger(), "=== 启动多线程控制循环 / Starting Multi-threaded Control Loop ===");
         RCLCPP_INFO(this->get_logger(), "控制频率: %.1f Hz", rlCtrlFreq_);
         

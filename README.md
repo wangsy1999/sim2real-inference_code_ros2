@@ -1,7 +1,39 @@
 # HighTorque RL Custom Inference Demo
 # 高擎机电强化学习推理演示
+[Mini Pi 705 维模型 · RK3588 导出与空跑指南](docs/mini_pi.md)
+
 
 [English](#english) | [中文](#中文)
+
+## 空跑与只读网页监控
+
+在有 ROS 2 Foxy、rclpy、ament_index_python 和匹配的 RKNN Runtime 的控制板上，从仓库根目录执行以下命令。Bash 用户将两处 .zsh 换为 .bash。
+
+```sh
+source /opt/ros/foxy/setup.zsh
+colcon build --symlink-install --packages-up-to hightorque_rl_inference
+source install/setup.zsh
+ros2 launch hightorque_rl_inference dry_run.launch.py
+```
+
+确认日志出现 `DRY RUN`。原来的 `hightorque_rl_inference.launch.py` 仍为真机模式，请勿同时启动。空跑只限制本推理节点，其他控制程序仍可驱动机器人。网页读取同一 ROS 域的公共话题，多个发布者会导致数据混合。
+
+- 空跑不创建关节和复位发布器，不订阅手柄，不调用底层配置服务。无需手柄，收到 `/sim2real_master_node/rbt_state`（至少 12 个位置）和 `/yesense_imu/imu` 后自动推理。任一输入超过 1 秒未更新时暂停，恢复后继续。仍需外部程序提供传感器数据。
+- 在控制板打开 http://127.0.0.1:8080/ 。远程查看时先在电脑执行 `ssh -N -L 8080:127.0.0.1:8080 用户名@控制板IP`，保持连接，在电脑打开相同地址。
+- 仅启动网页可运行 `ros2 run hightorque_rl_inference monitor.py`。仅空跑可运行 `ros2 run hightorque_rl_inference hightorque_rl_inference_node --ros-args -p dry_run:=true`。模式为启动时只读参数，默认关闭空跑。
+- 网页显示机身姿态、三轴角速度、12 个关节的实测位置、速度和目标位置。点击表格行可多选关节，按网页收到数据的时间绘制实测与目标曲线，支持 5、10、30 秒窗口。暂停绘图不影响推理和实时表格。目标位置来自只读诊断话题 `/rl_target_position`，空跑时不会下发给电机。
+
+在另一个已加载环境的终端核对空跑状态。
+
+```sh
+ros2 param get /hightorque_rl_inference_node dry_run
+ros2 node info /hightorque_rl_inference_node
+ros2 topic hz /rl_action
+```
+
+参数应为 true。节点发布者应包含 `/rl_observation` 和 `/rl_action`，不应包含 `/pi_plus_all`、`/pi_plus_preset`。服务客户端不应包含 `/develop/rl_path`。
+
+![网页监控示例，使用模拟数据](docs/monitor.png)
 
 ---
 

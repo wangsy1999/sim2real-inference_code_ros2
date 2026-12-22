@@ -15,6 +15,7 @@
 #include <shared_mutex>
 #include <mutex>
 #include <atomic>
+#include <cstdint>
 #include <vector>
 
 #ifdef PLATFORM_ARM
@@ -36,7 +37,9 @@ namespace hightorque_rl_inference
 
         private:
             // ===== 核心功能函数 / Core Functions =====
+            bool dryRun_{false};
             bool loadPolicy();
+            bool configureController();
             void updateObservation();
             void updateAction();
             void quat2euler();
@@ -55,7 +58,7 @@ namespace hightorque_rl_inference
             rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr jointCmdPub_;
             rclcpp::Publisher<std_msgs::msg::String>::SharedPtr presetPub_;
             rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr obsPub_;
-            rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr actionPub_;
+            rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr actionPub_, targetPub_;
             rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr robotStateSub_;
             rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr motorStateSub_;
             rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imuSub_;
@@ -132,8 +135,8 @@ namespace hightorque_rl_inference
             std::mutex stepMutex_;  // 保护step_
 
             std::atomic<bool> quit_;
-            std::atomic<bool> stateReceived_;
-            std::atomic<bool> imuReceived_;
+            std::atomic<int64_t> lastJointMs_{-1};
+            std::atomic<int64_t> lastImuMs_{-1};
             rclcpp::Time lastTrigger_;
             std::mutex triggerMutex_;  // 保护lastTrigger_
 

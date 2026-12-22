@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HighTorque · 关节监控</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--line:#293948;--dim:#a0b3c7;--actual:#53e1be;--target:#ffbd6c}
+body{margin:0;background:#0b1119;color:#eef5fc;font:14px system-ui,sans-serif}
+main{max-width:1340px;margin:auto;padding:24px 3%}
+header,.bar,.legend{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+small,footer,th,.legend{color:var(--dim);font-weight:400;font-size:12px}
+h1{font-size:24px;margin:4px 0}h2{font-size:16px;margin:0}
+section{padding:18px;border:1px solid var(--line);border-radius:14px;background:#121d29;min-width:0}
+.layout{display:grid;grid-template-columns:minmax(420px, 5fr) minmax(0,7fr);gap:16px;align-items:start}
+#body{display:grid;grid-template-columns:repeat(6,1fr);gap:14px;margin:16px 0}
+#body div{border-left:2px solid #3a5068;padding-left:12px}
+b,td,output{font:14px ui-monospace,monospace;font-variant-numeric:tabular-nums}
+b{display:block;margin-top:6px;font-size:20px}
+#status,.target,td:last-child{color:var(--target)}
+#status.ok,.actual,td:nth-child(2){color:var(--actual)}
+table{width:100%;border-collapse:collapse;text-align:right;margin-top:12px}
+td,th{padding:10px 4px;border-bottom:1px solid var(--line)}
+td:first-child,th:first-child{text-align:left;font-family:inherit}
+tr:has(:checked){background:#1c3342}
+tbody tr:hover{background:#213b4c}tbody tr,button,select,label,input{cursor:pointer}
+input{accent-color:var(--actual);vertical-align:middle;margin:0 7px 2px 0}
+button,select{color:#e0eaf3;background:#1b2a3a;border:1px solid #354a61;border-radius:6px;padding:6px 10px}
+button:hover,select:hover{border-color:var(--actual)}
+.legend{justify-content:start;margin:12px 0;gap:18px}
+article{border-top:1px solid var(--line);padding-top:12px}
+canvas{display:block;width:100%;height:180px}
+footer{margin-top:14px;line-height:1.8}
+@media(max-width:950px){.layout{grid-template-columns:1fr}#body{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:530px){section{padding:10px}td,th,small{font-size:11px;padding:9px 1px}b{font-size:16px}#body{gap:10px}#body div{padding-left:5px}input{margin-right:3px}canvas{height:145px}}
+</style>
+<main>
+<header><div><small>HIGHTORQUE　/　ROS 2</small><h1>关节与本体感知</h1></div><span id="status">正在连接…</span></header>
+<section id="body" aria-label="机身姿态与角速度"></section>
+<div class="layout">
+<section>
+<div class="bar"><h2>关节反馈</h2><div><button id="all">全选</button> <button id="clear">清空选择</button></div></div>
+<table><thead><tr><th>绘图 / 关节</th><th>位置 rad</th><th>速度 rad/s</th><th>目标位置 rad</th></tr></thead><tbody></tbody></table>
+</section>
+<section>
+<div class="bar"><h2>位置跟踪</h2><div><select id="window" aria-label="绘图时长"><option value="5">最近 5 秒</option><option value="10" selected>最近 10 秒</option><option value="30">最近 30 秒</option></select> <button id="pause">暂停绘图</button></div></div>
+<div class="legend"><span class="actual">━ 实测位置</span><span class="target">┄ 目标位置</span><span>单位 rad</span></div>
+<div id="charts"></div>
+</section>
+</div>
+<footer>勾选多个关节可分别绘图。曲线按网页接收时间采样，横线表示数据无效或超过 1 秒未更新。空跑时目标位置仅供对照。</footer>
+</main>
+<script>
+const el = selector => document.querySelector(selector);
+const fmt = value => Number.isFinite(value) ? value.toFixed(3) : '—';
+const metrics = ['横滚 Roll °','俯仰 Pitch °','偏航 Yaw °','ωX rad/s','ωY rad/s','ωZ rad/s'].map(label=>{
+  const item = document.createElement('div');
+  item.innerHTML = '<small>'+label+'</small><b>—</b>';
+  el('#body').append(item);
+  return item.lastChild;
+});
+const names = ['髋 Pitch','髋 Roll','大腿','小腿','踝 Pitch','踝 Roll'];
+const rows = Array.from({length:12}, (_,i)=>{
+  const name = (i<6?'左 ':'右 ')+names[i%6];
+  const row = el('tbody').insertRow();
+  const label = document.createElement('label');
+  const check = document.createElement('input');
+  check.type = 'checkbox';
+  check.checked = i===0 || i===6;
+  check.onchange = selectCharts;
+  label.append(check,name);
+  row.insertCell().append(label);
+  row.onclick = e=>{if(!e.target.closest('label')) check.click()};
+  return {name,check,cells:[row.insertCell(),row.insertCell(),row.insertCell()]};
+});
+let samples = [], frozen = null, charts = [];
+function selectCharts(){
+  const box = el('#charts');
+  box.replaceChildren();
+  charts = [];
+  rows.forEach(({name,check},index)=>{
+    if(!check.checked) return;
+    const panel = document.createElement('article');
+    panel.innerHTML='<div class="bar"><strong>'+name+'</strong><output></output></div><canvas></canvas>';
+    box.append(panel);
+    charts.push({index,canvas:panel.querySelector('canvas'),value:panel.querySelector('output')});
+  });
+  if(!charts.length) box.textContent='请在关节表中选择要绘制的关节。';
+  draw();
+}
+function draw(){
+  const stream = frozen || samples;
+  const end = stream.length ? stream[stream.length-1].t : performance.now();
+  const duration = Number(el('#window').value);
+  const points = stream.filter(p=>end-p.t<=duration*1000);
+  for(const {index,canvas,value} of charts){
+    const ratio = window.devicePixelRatio || 1;
+    const w=canvas.clientWidth, h=canvas.clientHeight;
+    if(w<70) continue;
+    if(canvas.width!==Math.round(w*ratio)||canvas.height!==Math.round(h*ratio)){
+      canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);
+    }
+    const ctx=canvas.getContext('2d');
+    ctx.setTransform(ratio,0,0,ratio,0,0);
+    ctx.clearRect(0,0,w,h);
+    const last=points[points.length-1];
+    value.textContent='实测 '+fmt(last?.joints?.[index])+'  /  目标 '+fmt(last?.target?.[index]);
+    const values=points.flatMap(p=>[p.joints?.[index],p.target?.[index]]).filter(Number.isFinite);
+    ctx.font='11px monospace';ctx.fillStyle='#a0b3c7';
+    if(!values.length){ctx.fillText('等待关节数据…',50,h/2);continue}
+    const low=Math.min(...values), high=Math.max(...values);
+    const pad=Math.max(0.01,(high-low)*0.15);
+    const x=t=>48+(w-70)*(1-(end-t)/(duration*1000));
+    const y=v=>16+(h-46)*(high+pad-v)/(high-low+2*pad);
+    ctx.setLineDash([]);ctx.lineWidth=1;ctx.strokeStyle='#2b3c4e';
+    for(let n=0;n<=4;n++){
+      const v=high+pad-(high-low+2*pad)*n/4;
+      ctx.fillText(v.toFixed(3),0,y(v)+4);
+      ctx.beginPath();ctx.moveTo(48,y(v));ctx.lineTo(w-22,y(v));ctx.stroke();
+    }
+    for(let n=0;n<=5;n++){
+      const s=duration*n/5;
+      ctx.fillText((s?'-'+s:'0')+'s',x(end-s*1000)-9,h-8);
+    }
+    for(const key of ['joints','target']){
+      ctx.strokeStyle=key==='target'?'#ffbd6c':'#53e1be';
+      ctx.setLineDash(key==='target'?[6,4]:[]);ctx.lineWidth=2;ctx.beginPath();
+      let prev=-Infinity;
+      for(const p of points){
+        const v=p[key]?.[index];
+        if(!Number.isFinite(v)){prev=-Infinity;continue}
+        if(p.t-prev>500) ctx.moveTo(x(p.t),y(v));
+        else ctx.lineTo(x(p.t),y(v));
+        prev=p.t;
+      }
+      ctx.stroke();
+    }
+  }
+}
+for(const id of ['all','clear']) el('#'+id).onclick=()=>{
+  rows.forEach(r=>r.check.checked=id==='all');selectCharts();
+};
+el('#pause').onclick=()=>{
+  frozen=frozen?null:samples.slice();
+  el('#pause').textContent=frozen?'继续绘图':'暂停绘图';draw();
+};
+el('#window').onchange=draw;
+window.addEventListener('resize',draw);
+function render(data){
+  metrics.forEach((b,i)=>b.textContent=fmt(i<3?data.angles?.[i]:data.rates?.[i-3]));
+  rows.forEach(({cells},i)=>{
+    const vals=[data.joints?.[i],data.joints?.[12+i],data.target?.[i]];
+    cells.forEach((c,j)=>c.textContent=fmt(vals[j]));
+  });
+  const t=performance.now();
+  samples.push({t,joints:data.joints,target:data.target});
+  while(t-samples[0].t>30000) samples.shift();
+  if(!frozen) draw();
+}
+async function poll(){
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),1000);
+  const status=el('#status');
+  try{
+    const response=await fetch('/api/live',{signal:controller.signal});
+    if(!response.ok) throw Error();
+    const data=await response.json();
+    render(data);
+    const missing=['joints','target','angles','rates'].filter(k=>!data[k]?.some(Number.isFinite));
+    status.className=missing.length?'':'ok';
+    status.textContent=missing.length?'等待'+(missing.includes('joints')?'关节反馈':missing.includes('target')?'目标位置':'本体感知'):'● 数据更新中';
+  }catch{
+    render({});status.className='';status.textContent='监控连接中断';
+  }finally{clearTimeout(timer);setTimeout(poll,100)}
+}
+selectCharts();poll();
+</script>
+</html>

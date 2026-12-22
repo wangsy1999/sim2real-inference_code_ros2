@@ -18,7 +18,10 @@ project(hightorque_rl_inference)
 add_compile_options(-std=c++17)
 
 find_package(ament_cmake REQUIRED)
+option(BUILD_LEGACY_RKNN "Build the original C++ RKNN controller" ON)
+if(BUILD_LEGACY_RKNN)
 find_package(rclcpp REQUIRED)
+find_package(rcl_interfaces REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
@@ -53,6 +56,7 @@ target_link_libraries(${PROJECT_NAME}_lib
 
 ament_target_dependencies(${PROJECT_NAME}_lib
   rclcpp
+  rcl_interfaces
   sensor_msgs
   geometry_msgs
   std_msgs
@@ -71,6 +75,7 @@ target_link_libraries(${PROJECT_NAME}_node
 
 ament_target_dependencies(${PROJECT_NAME}_node
   rclcpp
+  rcl_interfaces
   sensor_msgs
   geometry_msgs
   std_msgs
@@ -91,6 +96,8 @@ install(DIRECTORY include/${PROJECT_NAME}/
   DESTINATION include/${PROJECT_NAME}
 )
 
+endif()
+
 install(DIRECTORY launch/
   DESTINATION share/${PROJECT_NAME}/launch
 )
@@ -106,6 +113,9 @@ install(DIRECTORY policy/
 )
 
 ament_export_dependencies(rosidl_default_runtime)
+
+install(PROGRAMS scripts/mini_pi.py web/monitor.py DESTINATION lib/${PROJECT_NAME})
+install(FILES web/index.html DESTINATION share/${PROJECT_NAME}/web)
 
 ament_package()
 
